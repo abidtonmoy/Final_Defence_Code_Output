@@ -1,0 +1,368 @@
+# =============================================================================
+# PART 0: SETUP AND IMPORTS
+# =============================================================================
+# Install the necessary libraries
+!pip install optuna lightgbm xgboost
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.model_selection import train_test_split, cross_val_score # cross_val_score is needed for Optuna
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import (
+    accuracy_score, classification_report, confusion_matrix,
+    roc_curve, auc,
+    recall_score, f1_score  # <-- IMPORTED NEW METRICS
+)
+from sklearn.ensemble import RandomForestClassifier, VotingClassifier, StackingClassifier
+from sklearn.linear_model import LogisticRegression
+import lightgbm as lgb
+import xgboost as xgb
+import optuna # <-- Import Optuna
+import warnings
+
+# --- Setup ---
+warnings.filterwarnings('ignore')
+optuna.logging.set_verbosity(optuna.logging.WARNING) # Optuna setup
+sns.set_style("whitegrid")
+print("✅ All libraries imported successfully.")
+
+# =============================================================================
+# PART 1: LOAD THE *CLEANED* DATASET
+# =============================================================================
+file_path = 'cardio_cleaned_engineered.csv'
+print(f"\n--- Loading dataset: {file_path} ---")
+try:
+    df = pd.read_csv(file_path) # Use df for EDA
+    df_original = df.copy() # Use df_original for modeling
+    print("✅ Cleaned dataset loaded successfully.")
+except FileNotFoundError:
+    print(f"❌ Error: '{file_path}' not found.")
+    print("Please make sure 'cardio_cleaned_engineered.csv' is in your session.")
+    exit() # Stop if the file isn't found
+
+# =============================================================================
+# PART 2: EXPLORATORY DATA ANALYSIS (EDA)
+# =============================================================================
+print("\n" + "="*50)
+print("PART 2: EXPLORATORY DATA ANALYSIS (EDA)")
+print("="*50)
+
+# --- 2.1. Target Variable Distribution ---
+print("--- Generating Plot 1: Target Variable Distribution ---")
+plt.figure(figsize=(7, 5))
+ax = sns.countplot(x='cardio', hue='cardio', data=df, palette='pastel', legend=False)
+plt.title('Distribution of Target Variable (cardio)', fontsize=16, pad=20)
+plt.xlabel('Cardiovascular Disease', fontsize=12)
+plt.ylabel('Patient Count', fontsize=12)
+ax.set_xticklabels(['0 (No Disease)', '1 (Disease)'])
+
+# Add percentages
+total = len(df)
+for p in ax.patches:
+    percentage = '{:.1f}%'.format(100 * p.get_height() / total)
+    x = p.get_x() + p.get_width() / 2
+    y = p.get_height() + 200
+    ax.annotate(percentage, (x, y), ha='center', fontsize=12)
+plt.show()
+
+# --- 2.2. Correlation Heatmap ---
+print("--- Generating Plot 2: Correlation Heatmap ---")
+plt.figure(figsize=(16, 12))
+numeric_df = df.select_dtypes(include=['float64', 'int64'])
+corr_matrix = numeric_df.corr()
+sns.heatmap(corr_matrix, annot=True, fmt='.2f', cmap='coolwarm', linewidths=0.5)
+plt.title('Feature Correlation Matrix', fontsize=20, pad=20)
+plt.xticks(rotation=45)
+plt.yticks(rotation=0)
+plt.show()
+
+# --- 2.3. Key Feature Distributions by Target ---
+print("--- Generating Plot 3: Key Feature Distributions ---")
+fig, axes = plt.subplots(1, 3, figsize=(22, 7))
+fig.suptitle('Distribution of Key Predictors by Disease Status', fontsize=20, y=1.05)
+
+# a) Age Distribution
+sns.kdeplot(data=df, x='age', hue='cardio', fill=True, common_norm=False, palette='husl', ax=axes[0])
+axes[0].set_title('a) Age Distribution', fontsize=16)
+axes[0].set_xlabel('Age (Years)', fontsize=12)
+axes[0].legend(title='Cardio', labels=['No Disease', 'Disease'])
+
+# b) Systolic Blood Pressure
+sns.boxplot(data=df, x='cardio', y='ap_hi', palette='pastel', ax=axes[1])
+axes[1].set_title('b) Systolic Blood Pressure (ap_hi)', fontsize=16)
+axes[1].set_xlabel('Cardiovascular Disease', fontsize=12)
+axes[1].set_ylabel('Systolic Blood Pressure (mmHg)', fontsize=12)
+axes[1].set_xticklabels(['No Disease', 'Disease'])
+axes[1].set_ylim(50, 250) # Limit y-axis
+
+# c) Cholesterol Levels
+sns.countplot(data=df, x='cholesterol', hue='cardio', palette='bright', ax=axes[2])
+axes[2].set_title('c) Cholesterol Levels', fontsize=16)
+axes[2].set_xlabel('Cholesterol Level', fontsize=12)
+axes[2].set_ylabel('Patient Count', fontsize=12)
+axes[2].set_xticklabels(['Normal', 'Above Normal', 'Well Above Normal'])
+axes[2].legend(title='Cardio', labels=['No Disease', 'Disease'])
+
+plt.tight_layout()
+plt.show()
+
+# =============================================================================
+# PART 3: PREPARE DATA FOR MODELING
+# =============================================================================
+print("\n" + "="*50)
+print("PART 3: PREPARING DATA FOR MODELING")
+print("="*50)
+X = df_original.drop('cardio', axis=1)
+y = df_original['cardio']
+X = pd.get_dummies(X, columns=['bp_category'], drop_first=True)
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+numeric_cols = X_train.select_dtypes(include=np.number).columns
+scaler = StandardScaler()
+X_train[numeric_cols] = scaler.fit_transform(X_train[numeric_cols])
+X_test[numeric_cols] = scaler.transform(X_test[numeric_cols])
+print("✅ Data prepared, encoded, and scaled.")
+
+# =============================================================================
+# PART 4: HYPERPARAMETER TUNING WITH OPTUNA (***THIS IS THE SLOW PART***)
+# =============================================================================
+print("\n" + "="*50)
+print("PART 4: HYPERPARAMETER TUNING WITH OPTUNA")
+print("="*50)
+N_TRIALS = 50 # Number of iterations for the search. Increase for a more thorough search.
+
+# --- Random Forest Tuning with Optuna ---
+print("\n--- Tuning Random Forest ---")
+def objective_rf(trial):
+    params = {
+        'n_estimators': trial.suggest_int('n_estimators', 100, 1000),
+        'max_depth': trial.suggest_int('max_depth', 5, 50),
+        'min_samples_leaf': trial.suggest_int('min_samples_leaf', 1, 10),
+        'random_state': 42
+    }
+    model = RandomForestClassifier(**params)
+    # Use cross-validation to get a robust accuracy score
+    score = cross_val_score(model, X_train, y_train, n_jobs=-1, cv=3, scoring='accuracy').mean()
+    return score
+
+study_rf = optuna.create_study(direction='maximize')
+study_rf.optimize(objective_rf, n_trials=N_TRIALS)
+rf_best_params = study_rf.best_params
+print(f"Best RF Params: {rf_best_params}")
+rf_tuned = RandomForestClassifier(**rf_best_params, random_state=42)
+
+# --- XGBoost Tuning with Optuna ---
+print("\n--- Tuning XGBoost ---")
+def objective_xgb(trial):
+    params = {
+        'n_estimators': trial.suggest_int('n_estimators', 100, 1000),
+        'max_depth': trial.suggest_int('max_depth', 3, 10),
+        'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.3),
+        'random_state': 42
+    }
+    model = xgb.XGBClassifier(**params, eval_metric='logloss', use_label_encoder=False)
+    score = cross_val_score(model, X_train, y_train, n_jobs=-1, cv=3, scoring='accuracy').mean()
+    return score
+
+study_xgb = optuna.create_study(direction='maximize')
+study_xgb.optimize(objective_xgb, n_trials=N_TRIALS)
+xgb_best_params = study_xgb.best_params
+print(f"Best XGBoost Params: {xgb_best_params}")
+xgb_tuned = xgb.XGBClassifier(**xgb_best_params, eval_metric='logloss', use_label_encoder=False, random_state=42)
+
+# --- LightGBM Tuning with Optuna ---
+print("\n--- Tuning LGBM ---")
+def objective_lgbm(trial):
+    params = {
+        'n_estimators': trial.suggest_int('n_estimators', 100, 1000),
+        'max_depth': trial.suggest_int('max_depth', 3, 10),
+        'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.3),
+        'random_state': 42
+    }
+    model = lgb.LGBMClassifier(**params)
+    score = cross_val_score(model, X_train, y_train, n_jobs=-1, cv=3, scoring='accuracy').mean()
+    return score
+
+study_lgbm = optuna.create_study(direction='maximize')
+study_lgbm.optimize(objective_lgbm, n_trials=N_TRIALS)
+lgbm_best_params = study_lgbm.best_params
+print(f"Best LGBM Params: {lgbm_best_params}")
+lgbm_tuned = lgb.LGBMClassifier(**lgbm_best_params, random_state=42)
+
+print("✅ All models tuned successfully.")
+
+# =============================================================================
+# PART 5: BUILDING ADVANCED ENSEMBLES WITH TUNED MODELS
+# =============================================================================
+print("\n" + "="*60)
+print("PART 5: BUILDING ADVANCED ENSEMBLES WITH TUNED MODELS")
+print("="*60)
+voting_clf = VotingClassifier(
+    estimators=[('rf', rf_tuned), ('lgbm', lgbm_tuned), ('xgb', xgb_tuned)],
+    voting='soft'
+)
+stacking_clf = StackingClassifier(
+    estimators=[('lgbm', lgbm_tuned), ('xgb', xgb_tuned), ('rf', rf_tuned)],
+    final_estimator=LogisticRegression(),
+    cv=5
+)
+print("✅ Advanced ensemble models are defined.")
+
+# =============================================================================
+# PART 6: FINAL MODEL EVALUATION & COMPARISON
+# =============================================================================
+print("\n" + "="*50)
+print("PART 6: FINAL MODEL EVALUATION & COMPARISON")
+print("="*50)
+models = {
+    "Tuned Random Forest": rf_tuned,
+    "Tuned XGBoost": xgb_tuned,
+    "Tuned LGBM": lgbm_tuned,
+    "Voting Classifier": voting_clf,
+    "Stacking Classifier": stacking_clf
+}
+results_list = [] # <-- Use a list to store dicts
+model_probabilities = {}
+
+for name, model in models.items():
+    print(f"\n--- Evaluating: {name} ---")
+    model.fit(X_train, y_train)
+
+    # 1. Get predictions for metrics
+    y_pred = model.predict(X_test)
+
+    # --- CALCULATE ALL METRICS ---
+    accuracy = accuracy_score(y_test, y_pred)
+    # Recall and Sensitivity are the same thing
+    recall_sensitivity = recall_score(y_test, y_pred)
+    f1 = f1_score(y_test, y_pred)
+    # Specificity is the recall of the negative class (pos_label=0)
+    specificity = recall_score(y_test, y_pred, pos_label=0)
+
+    print(f"  Test Accuracy: {accuracy:.4f}")
+    print(f"  Test Recall (Sensitivity): {recall_sensitivity:.4f}")
+    print(f"  Test F1-Score: {f1:.4f}")
+    print(f"  Test Specificity: {specificity:.4f}")
+
+    # Append all results as a dictionary to the list
+    results_list.append({
+        'Model': name,
+        'Accuracy': accuracy,
+        'Recall (Sensitivity)': recall_sensitivity,
+        'F1-Score': f1,
+        'Specificity': specificity
+    })
+
+    # 2. Get probabilities for ROC curve
+    y_prob = model.predict_proba(X_test)[:, 1]
+    model_probabilities[name] = y_prob
+
+# Create the DataFrame from the list of dictionaries
+results_df = pd.DataFrame(results_list)
+results_df = results_df.sort_values(by='Accuracy', ascending=False).reset_index(drop=True)
+
+print("\n\n" + "="*30)
+print("     FINAL MODEL RANKING")
+print("="*30)
+print(results_df)
+
+# =============================================================================
+# PART 7: GENERATE BAR PLOT AND ROC CURVE
+# =============================================================================
+print("\n" + "="*50)
+print("PART 7: GENERATING PLOTS")
+print("="*50)
+
+# --- 7.1: Bar Plots for All Metrics ---
+print("\n--- Generating Bar Plots for All Metrics ---")
+
+# Melt the DataFrame to long format for easier plotting with Seaborn
+df_long = results_df.melt(id_vars=['Model'], var_name='Metric', value_name='Score')
+
+# Use catplot to create a grid of plots (one for each metric)
+g = sns.catplot(
+    data=df_long,
+    x='Score',
+    y='Model',
+    col='Metric',
+    kind='bar',
+    palette='viridis',
+    height=6,
+    aspect=0.8,
+    sharex=False
+)
+
+g.fig.suptitle('Model Performance Comparison by Metric', y=1.03, fontsize=16)
+g.set_titles("{col_name}", size=14)
+
+# Add labels to each bar
+for ax in g.axes.flat:
+    # Set a common x-limit for metrics that are close to 1.0
+    if ax.get_xlim()[1] > 0.8:
+         ax.set_xlim(left=0.8, right=1.0)
+
+    for p in ax.patches:
+        ax.annotate(
+            f'{p.get_width():.4f}',
+            (p.get_width(), p.get_y() + p.get_height() / 2),
+            ha='left',
+            va='center',
+            fontsize=9,
+            xytext=(5, 0),
+            textcoords='offset points'
+        )
+
+plt.tight_layout()
+plt.savefig("all_metrics_barplot.png")
+print("✅ Saved all metric bar plots to 'all_metrics_barplot.png'")
+plt.show()
+
+
+# --- 7.2: ROC Curve Plot (Unchanged) ---
+print("\n--- Generating ROC Curve Plot ---")
+plt.figure(figsize=(10, 8))
+plt.plot([0, 1], [0, 1], 'k--', label='Chance (AUC = 0.50)')
+
+# Plot ROC curve for each model
+for name, probs in model_probabilities.items():
+    fpr, tpr, _ = roc_curve(y_test, probs)
+    roc_auc = auc(fpr, tpr)
+    plt.plot(fpr, tpr, label=f'{name} (AUC = {roc_auc:.4f})')
+
+plt.xlabel('False Positive Rate (FPR)', fontsize=12)
+plt.ylabel('True Positive Rate (TPR)', fontsize=12)
+plt.title('Receiver Operating Characteristic (ROC) Curves', fontsize=16)
+plt.legend(loc='lower right')
+plt.grid(True)
+plt.tight_layout()
+plt.savefig("roc_curves.png")
+print("✅ Saved ROC curves plot to 'roc_curves.png'")
+plt.show()
+
+
+# =============================================================================
+# PART 8: BEST MODEL IN-DEPTH ANALYSIS
+# =============================================================================
+print("\n" + "="*50)
+print("PART 8: BEST MODEL ANALYSIS")
+print("="*50)
+
+best_model_name = results_df.loc[0, 'Model']
+best_model = models[best_model_name]
+
+print(f"\n--- In-depth analysis of the best model: {best_model_name} ---")
+y_pred_best = best_model.predict(X_test)
+print("\nClassification Report:")
+print(classification_report(y_test, y_pred_best, target_names=['No Disease', 'Disease']))
+print("\nConfusion Matrix:")
+cm = confusion_matrix(y_test, y_pred_best)
+plt.figure(figsize=(8, 6))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+            xticklabels=['No Disease', 'Disease'], yticklabels=['No Disease', 'Disease'])
+plt.xlabel('Predicted'); plt.ylabel('Actual'); plt.title(f'Confusion Matrix for {best_model_name}')
+plt.savefig("confusion_matrix_best_model.png")
+print("Saved confusion matrix to confusion_matrix_best_model.png")
+plt.show()
+
+print("\n✅✅✅ COMPLETE SCRIPT FINISHED. ✅✅✅")
